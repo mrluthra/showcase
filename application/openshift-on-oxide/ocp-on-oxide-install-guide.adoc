@@ -1,0 +1,1711 @@
+= Red Hat OpenShift on Oxide: Installation Guide
+:description: Installing OpenShift Container Platform with platform External and the Oxide Cloud Controller Manager
+:toc: macro
+:toc-title: Contents
+:toclevels: 2
+:sectanchors:
+:source-highlighter: rouge
+:imagesdir: images
+ifdef::env-github[]
+:tip-caption: :bulb:
+:note-caption: :information_source:
+:important-caption: :heavy_exclamation_mark:
+endif::[]
+
+Installing OpenShift Container Platform with Platform External and the Oxide Cloud Controller Manager.
+Step-by-step installation guide.
+
+[cols="1,3"]
+|===
+|Item |Value
+
+|Document version
+|1.0, November 2026
+
+|Validated with
+|OpenShift Container Platform 4.20.40, Oxide CLI 0.16.0, Oxide Cloud Controller Manager 0.8.0
+
+|Install method
+|User-provisioned infrastructure (UPI) with `platform: External`
+
+|Audience
+|Platform engineers installing OpenShift on an Oxide rack
+|===
+
+toc::[]
+
+== Overview
+
+This guide installs a highly available OpenShift Container Platform (OCP) cluster on Oxide virtual machines. It uses the `platform: External` install type, using Oxide Cloud Controller Manager (CCM), which connects OpenShift to the Oxide API.
+
+With the Oxide CCM in place, the cluster:
+
+* initializes every node from the Oxide API and sets its provider ID (`oxide://<instance-id>`), addresses, and instance type,
+* tracks node health through Oxide, and
+* turns Kubernetes `Service` objects of type `LoadBalancer` into Oxide floating IPs automatically.
+
+=== High Level Installation Steps
+
+. Bake three Red Hat Enterprise Linux CoreOS (RHCOS) images, one per node role (bootstrap, control plane, worker). Each image carries the URL of its Ignition config.
+. Generate the Ignition configs and host them in an S3 bucket that only our rack can read.
+. The bootstrap node boots and runs a temporary control plane behind an HAProxy load balancer.
+. Deploy the Oxide CCM. The three control plane nodes boot, and the CCM initializes them.
+. Bootstrap completes, and we remove the bootstrap node.
+. Workers boot, approve their certificates, the CCM initializes them, and the cluster operators settle.
+
+=== Architecture
+
+image::architecture.png[Red Hat OpenShift on Oxide architecture: platform External with the Oxide Cloud Controller Manager]
+
+[cols="1,3",options="header"]
+|===
+|Component |Role
+
+|*Load balancer instance (ocp-lb)*
+|Ubuntu VM running HAProxy. A floating IP gives outside access to the API (6443) and application ingress (80, 443). The Machine Config Server (22623) stays inside the VPC.
+
+|*Bootstrap node (temporary)*
+|Brings up the first control plane, then gets removed.
+
+|*3 control plane nodes*
+|etcd, API servers, controllers, and the Oxide CCM (two replicas).
+
+|*3 or more worker nodes*
+|Application workloads and the OpenShift ingress routers.
+
+|*S3 bucket*
+|Hosts the Ignition configs that nodes fetch on first boot.
+
+|*DNS*
+|Our DNS zone, with records for the API, internal API, and application wildcard.
+|===
+
+=== Final Deployment State
+
+image::final-deployment-state.png[Oxide instances after install: ocp-bootstrap, ocp-cp-0 to 2, ocp-lb, and ocp-worker-0 to 2, all running]
+
+== Installation Plan
+
+=== Names and addresses
+
+This guide uses the following plan. Change the names and the address block to suit our environment, and keep them consistent everywhere.
+
+[cols="2,3,3",options="header"]
+|===
+|Resource |Name |Address / size
+
+|Oxide project |`<project>` (example `ocp-pilot`) |
+|VPC / subnet |`ocp-vpc` / `ocp-subnet` |10.40.0.0/24
+|Load balancer |`ocp-lb` |10.40.0.5, 2 vCPU, 4 GiB, 60 GiB disk
+|Floating IP |`ocp-lb-ip` |Attached to `ocp-lb`
+|Bootstrap (temporary) |`ocp-bootstrap` |10.40.0.10, 4 vCPU, 16 GiB, 120 GiB
+|Control plane |`ocp-cp-0`, `ocp-cp-1`, `ocp-cp-2` |10.40.0.11 to .13, 8 vCPU, 16 GiB, 120 GiB
+|Workers |`ocp-worker-0`, `ocp-worker-1`, `ocp-worker-2` |10.40.0.21 to .23, 4 vCPU, 16 GiB, 120 GiB
+|Cluster name / base domain |`ocp` / `lab` |Cluster domain, `ocp.lab`
+|S3 bucket |`ocp-ignition-oxide` (us-east-1) |Holds three `.ign` files under `ocp/`
+|Install directory |`~/ocp-bin/4.20/install/cluster` |
+|===
+
+Oxide reserves the first five addresses of every subnet, so `.5` is the first usable address.
+
+TIP: Each node's Oxide instance name and hostname must be identical. Oxide DHCP hands the instance hostname to the node, the node registers in Kubernetes under that name, and the Oxide CCM finds the instance by that name.
+
+=== DNS Records
+
+Create these records in DNS before we start Phase 7. The DNS servers that Oxide DHCP hands to instances must be able to resolve them, because the nodes use those servers.
+
+[cols="3,1,3",options="header"]
+|===
+|Record |Type |Value
+
+|`api.<cluster>.<base-domain>` |A |Load balancer floating IP
+|`api-int.<cluster>.<base-domain>` |A |10.40.0.5 (load balancer private IP)
+|`*.apps.<cluster>.<base-domain>` |A |Load balancer floating IP
+|`ocp-bootstrap`, `ocp-cp-0..2`, `ocp-worker-0..2` `.<cluster>.<base-domain>` |A |Each node's private IP
+|===
+
+If we don't have a DNS zone we can use, follow Appendix A instead. It runs a small DNS server on the load balancer.
+
+=== PreRequisites
+
+* An Oxide silo user with the collaborator role on the project. The CCM uses an API token from this user.
+* An IP pool linked to the silo, for the load balancer floating IP and for LoadBalancer services.
+* An Ubuntu 24.04 image in our project or silo, for the load balancer.
+* A Red Hat pull secret from https://console.redhat.com/openshift/install/pull-secret[console.redhat.com/openshift/install/pull-secret].
+* An S3 bucket (AWS or any S3-compatible service with HTTPS).
+* A silo certificate signed by a CA our systems trust. If our silo uses a self-signed or private-CA certificate, also follow Appendix B.
+
+=== Workstation tools
+
+The commands assume macOS or Linux with these tools installed. Use the same OpenShift release for `openshift-install` and `oc`.
+
+[cols="2,2,4",options="header"]
+|===
+|Tool |Version used |Purpose
+
+|`openshift-install` |4.20.40 |Generates manifests and Ignition configs
+|`oc` |4.20.40 |OpenShift CLI
+|`oxide` |0.16.0 or later |Oxide CLI
+|`butane` |0.29.0 |Builds MachineConfigs
+|`jq` |1.7 or later |JSON processing
+|`aws` |2.x |S3 bucket management
+|===
+
+Local workstation folder structure:
+
+[source,text]
+----
+~/ocp-bin/4.20/
+├── openshift-install, oc, kubectl (binaries)
+└── install/
+    ├── ocp-env.sh            (source this first)
+    ├── install-config.yaml   (backup copy)
+    ├── cluster/              (manifests, .ign files, auth/kubeconfig)
+    └── ccm/                  (Oxide CCM YAMLs)
+----
+
+On macOS or local system, install missing tools with Homebrew (`brew install butane awscli jq`, `brew install oxidecomputer/tap/oxide-cli`). Download `openshift-install` and `oc` for our release from the OpenShift mirror, for example:
+
+[source,shell]
+----
+mkdir -p ~/ocp-bin/4.20 && cd ~/ocp-bin/4.20
+
+curl -LO https://mirror.openshift.com/pub/openshift-v4/clients/ocp/stable-4.20/openshift-install-mac-arm64.tar.gz
+
+curl -LO https://mirror.openshift.com/pub/openshift-v4/clients/ocp/stable-4.20/openshift-client-mac-arm64.tar.gz
+
+tar xzf openshift-install-mac-arm64.tar.gz && tar xzf openshift-client-mac-arm64.tar.gz
+
+xattr -d com.apple.quarantine openshift-install oc kubectl 2>/dev/null
+
+export PATH=~/ocp-bin/4.20:$PATH
+
+openshift-install version
+
+oc version --client
+----
+
+=== Environment file
+
+Keep every value in one file, `ocp-env.sh`, and source it in each terminal we use for the install.
+
+[source,shell]
+----
+mkdir -p ~/ocp-bin/4.20/install
+
+cat > ~/ocp-bin/4.20/install/ocp-env.sh <<'EOF'
+# Binaries (openshift-install, oc, kubectl 4.20.x)
+export PATH=~/ocp-bin/4.20:$PATH
+
+# OpenShift
+export OCP_VERSION=4.20                     # used for image names and Butane
+export CLUSTER=<cluster>        # e.g. ocp
+export BASE_DOMAIN=<domain>          # private lab domain, so names end in ocp.lab
+export INSTALL_DIR=~/ocp-bin/4.20/install/cluster
+export CLUSTER_DNS=10.40.0.5         # dnsmasq on ocp-lb
+
+# Oxide
+export OXIDE_PROFILE=<oxide_profile>  # CLI profile from ~/.config/oxide/credentials.toml
+export PROJECT=<project-name>         # e.g: ocp-pilot
+# The silo uses a self-signed certificate, so every oxide command needs --insecure.
+oxide () { command oxide --insecure "$@"; }
+
+# S3 (Ignition hosting)
+export AWS_REGION=<s3-bucket-region>  # e.g: us-east-1
+export BUCKET=<s3-bucket-name>        # e.g: ocp-ignition-oxide
+export S3_BASE="https://${BUCKET}.s3.${AWS_REGION}.amazonaws.com/${CLUSTER}"
+
+# Load balancer floating IP (empty until it gets created)
+export LB_FIP=$(oxide floating-ip view --project "$PROJECT" --floating-ip ocp-lb-ip 2>/dev/null | jq -r '.ip // empty')
+
+# Cluster access
+[ -f "$INSTALL_DIR/auth/kubeconfig" ] && export KUBECONFIG="$INSTALL_DIR/auth/kubeconfig"
+
+cd ~/ocp-bin/4.20/install
+echo "OCP ${OCP_VERSION} | cluster ${CLUSTER}.${BASE_DOMAIN} | project ${PROJECT} | S3 ${S3_BASE} | LB ${LB_FIP:-not created yet}"
+EOF
+
+source ~/ocp-bin/4.20/install/ocp-env.sh
+----
+
+Source the file again after Phase 1 (to pick up the floating IP) and after Phase 6 (to pick up the kubeconfig).
+
+== Phase 1: Credentials
+
+_Run from: Your Workstation_
+
+=== Oxide Project and CLI access
+
+Verify Oxide CLI access and create a project in Oxide silo, if not present.
+
+[source,shell]
+----
+oxide auth status
+oxide project view --project "$PROJECT" >/dev/null 2>&1 \
+  || oxide project create --name "$PROJECT" --description "OpenShift with platform External"
+----
+
+=== API token for the CCM
+
+The Oxide CCM runs inside the cluster and calls the Oxide API itself, so it needs an API token. For an already existing CLI profile, grab the token.
+
+[source,shell]
+----
+grep -A4 '<silo-name>' ~/.config/oxide/credentials.toml
+----
+
+TIP: *Best practice:* Use a dedicated Oxide user with the `collaborator` role on the project, and log in with a separate CLI profile:
+
+[source,shell]
+----
+( unset OXIDE_PROFILE; oxide --profile ocp-ccm auth login --host https://<our-silo>.sys.<our-rack-domain> )
+
+grep -A4 'ocp-ccm' ~/.config/oxide/credentials.toml
+----
+
+Capture the token for later phases.
+
+=== Pull secret and SSH key
+
+Pull secret from your redhat account and generate keypair on your local system.
+
+[source,shell]
+----
+# Save the pull secret from console.redhat.com
+
+vi ~/ocp-bin/4.20/install/pull-secret.json
+jq -r '.auths | keys[]' ~/ocp-bin/4.20/install/pull-secret.json
+ssh-keygen -t ed25519 -f ~/.ssh/ocp_ed25519 -N ""
+----
+
+The jq line should list registries like `cloud.openshift.com`, `quay.io`, and `registry.redhat.io`. If it errors, the file isn't valid JSON. Download a fresh one from `console.redhat.com` instead. The pull secret is tied to our Red Hat account, not to a cluster or OCP version, so if we already have one, reuse it.
+
+TIP: The public key will be added into `install-config.yaml` in later steps. The installer bakes it into the Ignition configs, and on first boot every RHCOS node adds it to the core user’s authorized keys.
+
+== Phase 2: Network
+
+_Run from: Your Workstation_
+
+=== VPC and Subnet
+
+Create required VPC and subnet in Oxide project
+
+[source,shell]
+----
+oxide vpc create --project "$PROJECT" --name ocp-vpc --dns-name ocpvpc \
+  --description "OpenShift cluster network"
+
+oxide vpc subnet create --project "$PROJECT" --vpc ocp-vpc --name ocp-subnet \
+  --ipv4-block 10.40.0.0/24 --description "OpenShift nodes and load balancer"
+----
+
+TIP: Oxide also creates a default subnet in every VPC, using 172.30.0.0/22. That range overlaps OpenShift’s default service network, 172.30.0.0/16, which would confuse routing between nodes and cluster services. This guide avoids the overlap with the nodes using their own subnet (10.40.0.0/24), and the install config moves the service network to 172.31.0.0/16.
+
+=== Firewall Rules
+
+`oxide vpc firewall-rules update` replaces the whole rule set. The commands below read the current rules (including the VPC defaults), add one rule for the load balancer, and write the combined set back. The MCS (Machine Config Server) on port 22623 is reachable inside the VPC only.
+
+[source,shell]
+----
+cat > fw-new-rules.json <<'EOF'
+[
+  {
+    "name": "allow-ocp-lb",
+    "description": "API and ingress on the OpenShift load balancer",
+    "status": "enabled", "direction": "inbound", "action": "allow", "priority": 100,
+    "targets": [{"type": "instance", "value": "ocp-lb"}],
+    "filters": {"protocols": [{"type": "tcp"}], "ports": ["6443", "80", "443"]}
+  }
+]
+EOF
+
+oxide vpc firewall-rules view --project "$PROJECT" --vpc ocp-vpc \
+  | jq --slurpfile new fw-new-rules.json '
+      {rules: ([.rules[] | select(.name != "allow-ocp-lb")
+        | {name, description, status, direction, action, priority, targets, filters}]
+        + $new[0])}' > fw-rules.json
+
+jq -r '.rules[].name' fw-rules.json
+
+oxide vpc firewall-rules update --project "$PROJECT" --vpc ocp-vpc --json-body fw-rules.json
+----
+
+Confirm that the printed list includes the default rules (`allow-internal-inbound`, `allow-ssh`, `allow-icmp`). To limit access, add `"hosts": [{"type": "ip_net", "value": "<cidr>"}]` to the filters, using the source address range the rack sees from our users.
+
+=== Floating IP
+
+[source,shell]
+----
+oxide floating-ip create --project "$PROJECT" --name ocp-lb-ip --description "OpenShift API and ingress"
+
+source ~/ocp-bin/4.20/install/ocp-env.sh && echo "$LB_FIP"
+----
+
+== Phase 3: Load balancer
+
+_Run from: Your Workstation_
+
+=== Create the instance
+
+A JSON body lets us choose the VPC, subnet, and fixed IP. Oxide sends the SSH keys saved in our Oxide user profile (Settings → SSH Keys) to the instance through cloud-init, so check that our key is there first with `oxide current-user ssh-key list`.
+
+[source,shell]
+----
+oxide current-user ssh-key list | jq -r '.[] | .name + "  " + .public_key[0:40]'
+----
+
+If the list is empty, or doesn't include the key, add it for every future instance:
+
+[source,shell]
+----
+oxide current-user ssh-key create \
+  --name <key_name> \
+  --description "<description>" \
+  --public-key "$(cat ~/.ssh/<key.pub>)"
+----
+
+TIP: Keys belong to our user in this silo. A different silo has its own list.
+
+TIP: Keys are only delivered at first boot. If we add a key to our profile after an instance is created, it won't show up on the instance. We'd have to recreate it or copy the key manually.
+
+Once done, create an OCP load balancer instance.
+
+[source,shell]
+----
+UBUNTU_IMAGE_ID=$(oxide image view --project "$PROJECT" --image <ubuntu-image> | jq -r .id)
+
+cat > ocp-lb.json <<EOF
+{
+  "name": "ocp-lb", "hostname": "ocp-lb", "description": "HAProxy for OpenShift",
+  "ncpus": 2, "memory": 4294967296,
+  "boot_disk": {
+    "type": "create", "name": "ocp-lb-boot", "description": "ocp-lb boot disk",
+    "size": 64424509440,
+    "disk_backend": {"type": "distributed", "disk_source": {"type": "image", "image_id": "${UBUNTU_IMAGE_ID}"}}
+  },
+  "network_interfaces": {"type": "create", "params": [{
+    "name": "net0", "description": "primary", "vpc_name": "ocp-vpc", "subnet_name": "ocp-subnet",
+    "ip_config": {"type": "v4", "value": {"ip": {"type": "explicit", "value": "10.40.0.5"}, "transit_ips": []}}
+  }]},
+  "start": true
+}
+EOF
+
+oxide instance create --project "$PROJECT" --json-body ocp-lb.json
+----
+
+=== Attach the floating IP
+
+[source,shell]
+----
+oxide floating-ip attach --project "$PROJECT" --floating-ip ocp-lb-ip --kind instance --parent ocp-lb
+
+--verify ssh works using FIP
+
+ssh ubuntu@"$LB_FIP" hostname
+----
+
+=== Install and Configure HAProxy
+
+[source,shell]
+----
+ssh ubuntu@"$LB_FIP"
+sudo apt-get update && sudo apt-get install -y haproxy
+----
+
+*Write the HAProxy config*
+
+[source,shell]
+----
+sudo tee /etc/haproxy/haproxy.cfg >/dev/null <<'EOF'
+global
+  log /dev/log local0
+  maxconn 20000
+defaults
+  log global
+  mode tcp
+  option tcplog
+  timeout connect 10s
+  timeout client 1m
+  timeout server 1m
+  retries 3
+
+frontend api
+  bind *:6443
+  default_backend api
+backend api
+  option httpchk GET /readyz HTTP/1.0
+  balance roundrobin
+  server ocp-bootstrap 10.40.0.10:6443 check check-ssl inter 10s fall 2 rise 3 verify none
+  server ocp-cp-0      10.40.0.11:6443 check check-ssl inter 10s fall 2 rise 3 verify none
+  server ocp-cp-1      10.40.0.12:6443 check check-ssl inter 10s fall 2 rise 3 verify none
+  server ocp-cp-2      10.40.0.13:6443 check check-ssl inter 10s fall 2 rise 3 verify none
+
+frontend mcs
+  bind *:22623
+  default_backend mcs
+backend mcs
+  balance roundrobin
+  server ocp-bootstrap 10.40.0.10:22623 check inter 1s
+  server ocp-cp-0      10.40.0.11:22623 check inter 1s
+  server ocp-cp-1      10.40.0.12:22623 check inter 1s
+  server ocp-cp-2      10.40.0.13:22623 check inter 1s
+
+frontend ingress-http
+  bind *:80
+  default_backend ingress-http
+backend ingress-http
+  balance source
+  server ocp-worker-0 10.40.0.21:80 check inter 1s
+  server ocp-worker-1 10.40.0.22:80 check inter 1s
+  server ocp-worker-2 10.40.0.23:80 check inter 1s
+
+frontend ingress-https
+  bind *:443
+  default_backend ingress-https
+backend ingress-https
+  balance source
+  server ocp-worker-0 10.40.0.21:443 check inter 1s
+  server ocp-worker-1 10.40.0.22:443 check inter 1s
+  server ocp-worker-2 10.40.0.23:443 check inter 1s
+EOF
+
+sudo haproxy -c -f /etc/haproxy/haproxy.cfg
+sudo systemctl enable haproxy
+sudo systemctl restart haproxy
+sudo ss -lntp | grep haproxy
+----
+
+TIP: The package starts HAProxy with its default config at install time, and only a restart loads the new file. The backends show as down until the nodes exist.
+
+From our Mac, confirm the API port answers through the floating IP.
+
+[source,shell]
+----
+% nc -vz -G 3 "$LB_FIP" 6443
+----
+
+== Phase 4: DNS
+
+_Run from: Your Workstation_
+
+Every node and every user must resolve the cluster names from DNS records in the installation plan. Pick one of the two options below.
+
+[cols="2,3,3",options="header"]
+|===
+|Option |Use when |What to do
+
+|A. our DNS (recommended)
+|We can create records in a DNS zone that the Oxide instances and our users already resolve against
+|Follow 3.1 below
+
+|B. Lab DNS on `ocp-lb`
+|We have no DNS zone we can use, for example in a lab or proof of concept
+|Skip 3.1, follow Appendix A.1 to A.3 now. Apply A.4 and A.5 when we reach Phases 5 and 6
+|===
+
+=== Create and Check the records
+
+Create the records from Installation Plan in DNS zone, then check them from inside the VPC, where the nodes resolve names:
+
+[source,shell]
+----
+ssh ubuntu@"$LB_FIP" "
+  dig +short api.$CLUSTER.$BASE_DOMAIN
+  dig +short api-int.$CLUSTER.$BASE_DOMAIN
+  dig +short test.apps.$CLUSTER.$BASE_DOMAIN
+  dig +short ocp-cp-0.$CLUSTER.$BASE_DOMAIN"
+----
+
+== Phase 5: Ignition Hosting
+
+_Run from: Your Workstation_
+
+We will hold ignition files in S3 bucket. `bootstrap.ign` contains the cluster CA private keys, so don't make the bucket public. Allow reads only from our rack's public egress address.
+
+=== Find the rack egress address
+
+[source,shell]
+----
+export EGRESS_IP=$(ssh ubuntu@"$LB_FIP" 'curl -s https://checkip.amazonaws.com' | tr -d '[:space:]')
+
+echo "$EGRESS_IP"
+----
+
+If our network has several egress addresses, use the range instead of a single `/32`.
+
+=== Apply the bucket policy
+
+[source,shell]
+----
+aws s3api put-public-access-block --bucket "$BUCKET" \
+  --public-access-block-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=false,RestrictPublicBuckets=false
+
+cat > bucket-policy.json <<EOF
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Sid": "OxideRackOnly", "Effect": "Allow", "Principal": "*",
+    "Action": "s3:GetObject",
+    "Resource": "arn:aws:s3:::${BUCKET}/${CLUSTER}/*",
+    "Condition": {"IpAddress": {"aws:SourceIp": ["${EGRESS_IP}/32"]}}
+  }]
+}
+EOF
+
+aws s3api put-bucket-policy --bucket "$BUCKET" --policy file://bucket-policy.json
+
+aws s3api get-bucket-policy --bucket "$BUCKET" --query Policy --output text | jq .
+----
+
+=== Record the Ignition URLs
+
+[source,shell]
+----
+echo "$S3_BASE/bootstrap.ign"; echo "$S3_BASE/master.ign"; echo "$S3_BASE/worker.ign"
+----
+
+Record these URLs for the next phase to be used into the images. Because the URLs stay the same, we can reuse the images for every reinstall.
+
+== Phase 6: Bake the RHCOS images
+
+_Run from: Oxide Ubuntu box, ocp-lb_
+
+RHCOS configures itself on first boot from an Ignition config. Oxide doesn't offer a metadata service that Ignition reads, so we write the Ignition URL into the `ignition.firstboot` file on each image's boot partition. GRUB reads that file on first boot only and passes its contents to the kernel. This phase runs on `ocp-lb`, which is a Linux host inside the rack network, so the image download and upload stay local.
+
+=== Prepare ocp-lb
+
+Install the Linux build of the Oxide CLI that matches our workstation version, then set the variables in the `ocp-lb` shell:
+
+[source,shell]
+----
+ssh ubuntu@"$LB_FIP"
+
+cd /tmp
+
+wget https://github.com/oxidecomputer/oxide.rs/releases/download/v0.16.0%2B2026032500.0.0/oxide-cli-x86_64-unknown-linux-gnu.tar.xz
+
+tar xf oxide-cli-x86_64-unknown-linux-gnu.tar.xz
+
+sudo install -m 0755 "$(tar tf oxide-cli-x86_64-unknown-linux-gnu.tar.xz | grep -E '(^|/)oxide$')" /usr/local/bin/oxide
+
+export OXIDE_HOST=https://<silo>.sys.<rack-domain>
+export OXIDE_TOKEN=<our-token>
+export PROJECT=<project>
+export OCP_VERSION=4.20
+export S3_BASE="<value of S3_BASE from our workstation>"
+
+oxide project list | jq -r '.[].name'
+----
+
+=== Get the image URL (workstation)
+
+[source,shell]
+----
+rhcos_url = $(openshift-install coreos print-stream-json \
+  | jq -r '.architectures.x86_64.artifacts.metal.formats["raw.gz"].disk.location')
+----
+
+=== Download the image
+
+[source,shell]
+----
+mkdir -p ~/rhcos && cd ~/rhcos
+curl -L -o rhcos-metal.raw.gz $rhcos_url
+gunzip rhcos-metal.raw.gz
+sudo mkdir -p /mnt/rhcos-boot
+----
+
+=== Verify the boot partition layout
+
+Look inside the downloaded image file to confirm the boot partition layout:
+
+[source,shell]
+----
+LOOP=$(sudo losetup --find --show --partscan rhcos-metal.raw | tr -d '\r')
+lsblk -o NAME,SIZE,FSTYPE,LABEL "$LOOP"
+----
+
+Expected output:
+
+[source,text]
+----
+ubuntu@ocp-lb:~/rhcos$ lsblk -o NAME,SIZE,FSTYPE,LABEL "$LOOP"
+NAME       SIZE FSTYPE LABEL
+loop0      3.2G
+├─loop0p1    1M
+├─loop0p2  127M vfat   EFI-SYSTEM
+├─loop0p3  384M ext4   boot
+└─loop0p4  2.7G xfs    root
+----
+
+Look inside the partition with label `boot` (typically `${LOOP}p3`, ext4) to confirm `ignition.firstboot`:
+
+[source,shell]
+----
+BOOTPART=$(lsblk -lnpo NAME,LABEL "$LOOP" | awk '$2=="boot"{print $1}')
+sudo mkdir -p /mnt/rhcos-boot
+sudo mount "$BOOTPART" /mnt/rhcos-boot
+ls /mnt/rhcos-boot          # expect ignition.firstboot, grub2, loader, ostree
+sudo cat /mnt/rhcos-boot/ignition.firstboot      # usually empty in a fresh image
+sudo grep -rn "ignition.firstboot" /mnt/rhcos-boot/grub2/ | head  # proves GRUB still reads the file
+sudo umount /mnt/rhcos-boot
+sudo losetup -d "$LOOP"
+----
+
+Expected output inside boot partition:
+
+[source,text]
+----
+ubuntu@ocp-lb:~/rhcos$ ls /mnt/rhcos-boot
+boot  bootupd-state.json  coreos  efi  grub2  ignition.firstboot  loader  loader.1 lost+found  ostree
+----
+
+=== Write and Upload one image per role
+
+The loop writes each role's Ignition URL into the image, reads it back from inside the image to confirm it, and only then uploads the image to Oxide.
+
+[source,shell]
+----
+V=${OCP_VERSION//./}
+
+for role in bootstrap master worker; do
+  [ -n "$S3_BASE" ] || { echo "ERROR: S3_BASE is empty"; break; }
+  cp --sparse=always rhcos-metal.raw "rhcos-${role}.raw"
+  LOOP=$(sudo losetup --find --show --partscan "rhcos-${role}.raw" | tr -d '\r')
+  sudo udevadm settle
+  BOOTPART=$(lsblk -lnpo NAME,LABEL "$LOOP" | awk '$2=="boot"{print $1}')
+  if [ -z "$BOOTPART" ] || ! sudo mount "$BOOTPART" /mnt/rhcos-boot || ! mountpoint -q /mnt/rhcos-boot; then
+    echo "ERROR: could not mount the boot partition for ${role}"; sudo losetup -d "$LOOP"; break
+  fi
+  printf "set ignition_network_kcmdline='ignition.config.url=%s/%s.ign console=ttyS0,115200n8'\n" "$S3_BASE" "$role" \
+    | sudo tee /mnt/rhcos-boot/ignition.firstboot
+  if ! sudo grep -q "ignition.config.url=${S3_BASE}/${role}.ign" /mnt/rhcos-boot/ignition.firstboot; then
+    echo "ERROR: check failed for ${role}"; sudo umount /mnt/rhcos-boot; sudo losetup -d "$LOOP"; break
+  fi
+  sync; sudo umount /mnt/rhcos-boot; sudo losetup -d "$LOOP"
+  echo "OK: ${role} image edited"
+  oxide disk import --project "$PROJECT" --path "rhcos-${role}.raw" \
+    --disk "rhcos-${V}-${role}-import" --description "RHCOS ${OCP_VERSION} ${role} import" \
+    --snapshot "rhcos-${V}-${role}-snap" --image "rhcos-${V}-${role}" \
+    --image-description "RHCOS ${OCP_VERSION} metal, Ignition URL for ${role}" \
+    --image-os rhcos --image-version "${OCP_VERSION}"
+  rm -f "rhcos-${role}.raw"
+done
+
+oxide image list --project "$PROJECT" | jq -r '.[].name'
+----
+
+Each role prints its `set ignition_network_kcmdline=...` line and `OK: <role> image edited` before the upload. If the loop prints `ERROR:`, it stops before uploading.
+
+Example output:
+
+[source,text]
+----
+set ignition_network_kcmdline='ignition.config.url=https://ocp-ignition-oxide.s3.us-east-1.amazonaws.com/ocp/bootstrap.ign nameserver=10.40.0.5 console=ttyS0,115200n8'
+OK: bootstrap image edited
+Creating disk "rhcos-420-bootstrap-import"
+[00:01:37] [█████████████████████████████████████████████████] 3.18 GiB/3.18 GiB (33.47 MiB/s, 0sDone!
+
+set ignition_network_kcmdline='ignition.config.url=https://ocp-ignition-oxide.s3.us-east-1.amazonaws.com/ocp/master.ign nameserver=10.40.0.5 console=ttyS0,115200n8'
+OK: master image edited
+Creating disk "rhcos-420-master-import"
+[00:01:33] [█████████████████████████████████████████████████] 3.18 GiB/3.18 GiB (34.70 MiB/s, 0sDone!
+
+set ignition_network_kcmdline='ignition.config.url=https://ocp-ignition-oxide.s3.us-east-1.amazonaws.com/ocp/worker.ign nameserver=10.40.0.5 console=ttyS0,115200n8'
+OK: worker image edited
+Creating disk "rhcos-420-worker-import"
+[00:02:04] [█████████████████████████████████████████████████] 3.18 GiB/3.18 GiB (26.18 MiB/s, 0sDone!
+ubuntu@ocp-lb:~/rhcos$
+----
+
+=== Verify New Images
+
+Verify images are available in Oxide Silo through CLI or UI.
+
+[source,shell]
+----
+oxide image list --project "$PROJECT" | jq -r '.[].name'
+----
+
+image::project-images.png[Project images in the Oxide console: rhcos-420-bootstrap, rhcos-420-master, rhcos-420-worker]
+
+TIP: `oxide disk import` also leaves an import disk and a snapshot behind for each role (`rhcos-420-<role>-import`, `rhcos-420-<role>-snap`). Keep the snapshots, because each image is built from one. The three import disks are no longer needed. Delete them to free space, if needed with this command.
+
+[source,shell]
+----
+for role in bootstrap master worker; do oxide disk delete --project "$PROJECT" --disk "rhcos-${V}-${role}-import"; done
+----
+
+== Phase 7: Install config, manifests, and Ignition
+
+_Run from: Your Workstation_
+
+Ignition certificates expire 24 hours after we generate them. Finish bootstrap within that window.
+
+=== Install-config.yaml
+
+Create an install config file in your workstation.
+
+[source,shell]
+----
+mkdir -p "$INSTALL_DIR"
+
+cat > ~/ocp-bin/4.20/install/install-config.yaml <<EOF
+apiVersion: v1
+baseDomain: ${BASE_DOMAIN}
+metadata:
+  name: ${CLUSTER}
+controlPlane:
+  name: master
+  architecture: amd64
+  hyperthreading: Enabled
+  replicas: 3
+compute:
+- name: worker
+  architecture: amd64
+  hyperthreading: Enabled
+  replicas: 0
+networking:
+  networkType: OVNKubernetes
+  clusterNetwork:
+  - cidr: 10.128.0.0/14
+    hostPrefix: 23
+  machineNetwork:
+  - cidr: 10.40.0.0/24
+  serviceNetwork:
+  - 172.31.0.0/16
+platform:
+  external:
+    platformName: oxide
+    cloudControllerManager: External
+pullSecret: '$(jq -c . ~/ocp-bin/4.20/install/pull-secret.json)'
+sshKey: '$(cat ~/.ssh/ocp_ed25519.pub)'
+EOF
+
+cp ~/ocp-bin/4.20/install/install-config.yaml "$INSTALL_DIR/"
+----
+
+`platformName` is informational only. `cloudControllerManager: External` is the field that makes OpenShift run the kubelet and controllers with `--cloud-provider=external` and taint new nodes until a CCM initializes them.
+
+=== Manifests
+
+[source,shell]
+----
+openshift-install create manifests --dir "$INSTALL_DIR"
+
+grep -A4 platformStatus "$INSTALL_DIR/manifests/cluster-infrastructure-02-config.yml"
+
+#before
+grep -A4 mastersSchedulable "$INSTALL_DIR/manifests/cluster-scheduler-02-config.yml"
+
+sed -i '' 's/mastersSchedulable: true/mastersSchedulable: false/' \
+  "$INSTALL_DIR/manifests/cluster-scheduler-02-config.yml"
+
+#after
+grep -A4 mastersSchedulable "$INSTALL_DIR/manifests/cluster-scheduler-02-config.yml"
+----
+
+The `grep` should show `state: External` and `type: External`. Setting `mastersSchedulable: false` keeps workloads, including the ingress routers, on the workers, which is where HAProxy sends ports 80 and 443.
+
+=== Kubelet Provider ID MachineConfig (Optional)
+
+Each Oxide instance carries a small `cidata` disk whose `meta-data` includes the instance ID, similar to AWS metadata service. This MachineConfig reads it and sets the kubelet provider ID to `oxide://<instance-id>`, the format the Oxide CCM uses.
+
+TIP: The Oxide CCM can find nodes by name without it, but setting it makes node-to-instance mapping explicit and survives renames.
+
+[source,shell]
+----
+cd ~/ocp-bin/4.20/install
+
+for role in master worker; do
+cat > "providerid-${role}.bu" <<EOF
+variant: openshift
+version: ${OCP_VERSION}.0
+metadata:
+  name: 00-${role}-oxide-kubelet-providerid
+  labels:
+    machineconfiguration.openshift.io/role: ${role}
+storage:
+  files:
+  - path: /usr/local/bin/oxide-kubelet-providerid
+    mode: 0755
+    contents:
+      inline: |
+        #!/bin/bash
+        set -euo pipefail
+        CONF=/etc/systemd/system/kubelet.service.d/20-providerid.conf
+        if [ -e "\${CONF}" ]; then exit 0; fi
+        MNT=\$(mktemp -d)
+        mount -o ro /dev/disk/by-label/cidata "\${MNT}"
+        ID=\$(grep -o '"instance-id":"[^"]*"' "\${MNT}/meta-data" | cut -d'"' -f4)
+        umount "\${MNT}"; rmdir "\${MNT}"
+        [ -n "\${ID}" ] || { echo "no instance-id in cidata" >&2; exit 1; }
+        mkdir -p /etc/systemd/system/kubelet.service.d
+        printf '[Service]\nEnvironment="KUBELET_PROVIDERID=oxide://%s"\n' "\${ID}" > "\${CONF}"
+systemd:
+  units:
+  - name: oxide-kubelet-providerid.service
+    enabled: true
+    contents: |
+      [Unit]
+      Description=Set kubelet provider ID from Oxide cidata
+      Before=kubelet.service
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      ExecStart=/usr/local/bin/oxide-kubelet-providerid
+      [Install]
+      WantedBy=multi-user.target
+EOF
+butane "providerid-${role}.bu" -o "cluster/openshift/99_openshift-machineconfig_00-${role}-oxide-kubelet-providerid.yaml"
+done
+----
+
+=== Generate and upload Ignition
+
+[source,shell]
+----
+openshift-install create ignition-configs --dir "$INSTALL_DIR"
+
+for f in bootstrap master worker; do
+  aws s3 cp "$INSTALL_DIR/${f}.ign" "s3://${BUCKET}/${CLUSTER}/${f}.ign" --content-type application/json
+done
+
+ssh ubuntu@"$LB_FIP" "curl -s -o /dev/null -w '%{http_code}\n' $S3_BASE/master.ign"
+# 200
+
+curl -s -o /dev/null -w '%{http_code}\n' "$S3_BASE/master.ign"
+# 403 from outside the rack
+
+source ~/ocp-bin/4.20/install/ocp-env.sh
+----
+
+Expected output:
+
+[source,text]
+----
+% ls -lh cluster/*.ign
+-rw-r-----@ 1 jatinderluthra  staff   299K Oct 14 17:03 cluster/bootstrap.ign
+-rw-r-----@ 1 jatinderluthra  staff   1.7K Oct 14 17:03 cluster/master.ign
+-rw-r-----@ 1 jatinderluthra  staff   1.7K Oct 14 17:03 cluster/worker.ign
+----
+
+== Phase 8: Bootstrap and deploy the CCM
+
+_Run from: Your Workstation_
+
+Create anti-affinity groups for control plane and worker nodes:
+
+[source,shell]
+----
+oxide instance anti-affinity create --project "$PROJECT" --name ocp-cp-aa \
+  --description "OpenShift control plane, one per sled" --policy fail --failure-domain sled
+
+oxide instance anti-affinity create --project "$PROJECT" --name ocp-worker-aa \
+  --description "OpenShift workers, spread across sleds" --policy fail --failure-domain sled
+
+oxide instance anti-affinity list --project "$PROJECT" | jq -r '.[] | "\(.name) \(.policy)  \(.failure_domain)"'
+----
+
+Define the node helper once in the terminal we use:
+
+[source,shell]
+----
+mknode () {   # mknode <name> <ip> <image> <ncpus> <mem_gib> <disk_gib> <anti-affinity-group>
+  local name=$1 ip=$2 image=$3 cpus=$4 mem=$5 disk=$6 aa=$7
+  local image_id=$(oxide image view --project "$PROJECT" --image "$image" | jq -r .id)
+  local aa_json="[]"; [ -n "$aa" ] && aa_json="[\"${aa}\"]"
+  cat > "${name}.json" <<EOF
+{
+  "name": "${name}",
+  "hostname": "${name}",
+  "description": "OpenShift ${name}",
+  "ncpus": ${cpus},
+  "memory": $((mem * 1024 * 1024 * 1024)),
+  "boot_disk": {
+    "type": "create", "name": "${name}-boot", "description": "${name} boot disk",
+    "size": $((disk * 1024 * 1024 * 1024)),
+    "disk_backend": {"type": "distributed", "disk_source": {"type": "image", "image_id": "${image_id}"}}
+  },
+  "network_interfaces": {
+    "type": "create",
+    "params": [{
+      "name": "net0", "description": "primary",
+      "vpc_name": "ocp-pilot-vpc", "subnet_name": "ocp-pilot-subnet",
+      "ip_config": {"type": "v4", "value": {"ip": {"type": "explicit", "value": "${ip}"}, "transit_ips": []}}
+    }]
+  },
+  "anti_affinity_groups": ${aa_json},
+  "ssh_public_keys": [],
+  "start": true
+}
+EOF
+  oxide instance create --project "$PROJECT" --json-body "${name}.json" | jq -r '.name + "  " + .id'
+}
+----
+
+.What are anti-affinity groups in Oxide?
+[TIP]
+====
+OpenShift’s highly available topology assumes its three control plane nodes fail independently. Each one runs a member of etcd, the database that stores the entire cluster state. etcd stays writable only while a majority of members (two of three) are healthy. If two control plane nodes shared a sled and that sled failed, etcd would lose its majority. The Kubernetes API would then stop accepting changes, and the cluster couldn’t schedule, scale or recover workloads until the sled came back. On public clouds, OpenShift gets this independence by spreading nodes across availability zones. On Oxide, the equivalent failure domain is the sled.
+====
+
+=== Create the bootstrap node
+
+[source,shell]
+----
+V=${OCP_VERSION//./}
+
+mknode ocp-bootstrap 10.40.0.10 "rhcos-${V}-bootstrap" 4 16 120
+
+oxide instance serial console --project "$PROJECT" --instance ocp-bootstrap
+----
+
+The console shows the kernel, then Ignition fetching `bootstrap.ign` (`GET result: OK`), a reboot, and the `ocp-bootstrap login:` prompt. Exit the console with kbd:[Ctrl+\]] followed by kbd:[Ctrl+C].
+
+=== Verify bootstrap
+
+[source,shell]
+----
+ssh -i ~/.ssh/ocp_ed25519 -J ubuntu@"$LB_FIP" core@10.40.0.10 '
+  sudo journalctl -b 0 -t ignition --no-pager 2>/dev/null | grep -E "GET|result|user-provided" | head;
+  journalctl -b -1 --no-pager 2>/dev/null | grep -iE "ignition.*(GET|result|user-provided)" | head;
+  echo ---; grep nameserver /etc/resolv.conf; getent hosts api-int.ocp.lab;
+  echo ---; systemctl is-active bootkube release-image kubelet'
+----
+
+Expected output:
+
+[source,text]
+----
+Warning: Permanently added '10.40.0.10' (ED25519) to the list of known hosts.
+Oct 14 22:07:01 ocp-bootstrap ignition[742]: GET https://ocp-ignition-oxide.s3.us-east-1.amazonaws.com/ocp/bootstrap.ign: attempt #1
+Oct 14 22:07:01 ocp-bootstrap ignition[742]: GET result: OK
+Oct 14 22:07:06 ocp-bootstrap ignition[1104]: files: createResultFile: createFiles: op(8d): [started]  writing file "/sysroot/etc/.ignition-result.json"
+Oct 14 22:07:06 ocp-bootstrap ignition[1104]: files: createResultFile: createFiles: op(8d): [finished] writing file "/sysroot/etc/.ignition-result.json"
+---
+nameserver 10.40.0.5
+10.40.0.5       api-int.ocp.lab
+---
+active
+active
+active
+----
+
+[cols="1,1",options="header"]
+|===
+|Output |Confirmation
+
+|SSH logs in as `core`
+|Ignition installed your SSH key from `install-config.yaml`
+
+|`GET .../ocp/bootstrap.ign` then `GET result: OK`
+|GRUB passed the baked URL, and S3 served the file to the rack (bucket policy OK)
+
+|`writing file "/sysroot/etc/.ignition-result.json"`
+|Ignition finished applying the config
+
+|`nameserver 10.40.0.5`, `api-int.ocp.lab` → `10.40.0.5`
+|The NetworkManager DNS file patched into `bootstrap.ign` (Step 6.5) is in effect after boot
+
+|`active` ×3 (bootkube, release-image, kubelet)
+|The temporary control plane is starting
+|===
+
+=== Create Control Plane
+
+[source,shell]
+----
+mknode ocp-cp-0 10.40.0.11 "rhcos-${V}-master" 8 16 120
+mknode ocp-cp-1 10.40.0.12 "rhcos-${V}-master" 8 16 120
+mknode ocp-cp-2 10.40.0.13 "rhcos-${V}-master" 8 16 120
+----
+
+Each control plane node fetches its configuration from the Machine Config Server through `api-int`, installs the RHCOS version that matches the OpenShift release, and reboots once.
+
+=== Verify Control Planes
+
+[source,shell]
+----
+for ip in 10.40.0.11 10.40.0.12 10.40.0.13; do
+  echo "== $ip"
+  ssh -i ~/.ssh/ocp_ed25519 -o StrictHostKeyChecking=accept-new -J ubuntu@"$LB_FIP" core@$ip '
+    journalctl -b -1 --no-pager 2>/dev/null | grep -E "ignition.*GET.*22623|GET result" | tail -3;
+    rpm-ostree status --booted | grep -m1 Version;
+    grep nameserver /etc/resolv.conf; systemctl is-active kubelet'
+done
+----
+
+Expected output:
+
+[source,text]
+----
+== 10.40.0.11
+Warning: Permanently added '10.40.0.11' (ED25519) to the list of known hosts.
+Oct 14 22:15:57 ocp-cp-0 ignition[743]: GET result: OK
+Oct 14 22:15:57 ocp-cp-0 ignition[743]: GET https://api-int.ocp.lab:22623/config/master: attempt #1
+Oct 14 22:15:58 ocp-cp-0 ignition[743]: GET result: OK
+                  Version: 9.6.20260917-0 (2026-09-22T22:37:37Z)
+nameserver 10.40.0.5
+active
+== 10.40.0.12
+Warning: Permanently added '10.40.0.12' (ED25519) to the list of known hosts.
+Oct 14 22:16:07 ocp-cp-1 ignition[736]: GET result: OK
+Oct 14 22:16:07 ocp-cp-1 ignition[736]: GET https://api-int.ocp.lab:22623/config/master: attempt #1
+Oct 14 22:16:08 ocp-cp-1 ignition[736]: GET result: OK
+                  Version: 9.6.20260917-0 (2026-09-22T22:37:37Z)
+nameserver 10.40.0.5
+active
+== 10.40.0.13
+Warning: Permanently added '10.40.0.13' (ED25519) to the list of known hosts.
+Oct 14 22:16:24 ocp-cp-2 ignition[749]: GET result: OK
+Oct 14 22:16:24 ocp-cp-2 ignition[749]: GET https://api-int.ocp.lab:22623/config/master: attempt #1
+Oct 14 22:16:24 ocp-cp-2 ignition[749]: GET result: OK
+                  Version: 9.6.20260917-0 (2026-09-22T22:37:37Z)
+nameserver 10.40.0.5
+active
+----
+
+=== Confirm the platform
+
+*Wait for the temporary API*
+
+[source,shell]
+----
+export KUBECONFIG="$INSTALL_DIR/auth/kubeconfig"
+
+until oc get infrastructure cluster -o jsonpath='{.status.platformStatus.type}' 2>/dev/null; do
+  echo "waiting for bootstrap API..."; sleep 20
+done; echo
+
+oc get infrastructure cluster -o jsonpath='{.status.platformStatus.external}{"\n"}'
+----
+
+Expected output: `External` and `{"cloudControllerManager":{"state":"External"}}`.
+
+Cluster itself confirms what’s in the manifest. The platform is `External`, and the cluster expects an outside CCM, so kubelets run with `--cloud-provider=external` and every node waits with the `node.cloudprovider.kubernetes.io/uninitialized` taint until the Oxide CCM initializes it in next steps.
+
+=== Write the CCM manifests
+
+These follow Red Hat's template for a provider CCM on OpenShift, filled in with the Oxide CCM's own RBAC rules, image, and environment variables. Differences from the Oxide upstream manifest:
+
+* Own namespace with `openshift.io/run-level: "0"` and privileged pod security labels, as Red Hat recommends, so a `hostNetwork` pod is allowed before the cluster's security policies are fully up.
+* `KUBERNETES_SERVICE_HOST` points at `api-int`. During bootstrap the service network isn't routable yet, so in-cluster config would otherwise dial `172.31.0.1` and hang. Red Hat's template does the same thing by sourcing `/etc/kubernetes/apiserver-url.env` from a shell. The Oxide image is distroless with no shell, so you set the variables directly.
+* Two replicas pinned to control plane nodes with anti-affinity. The CCM uses standard Kubernetes leader election, so only one is active.
+* Tolerations for OpenShift's `node-role.kubernetes.io/master` taint, which the upstream chart doesn't include.
+
+[source,shell]
+----
+mkdir -p ~/ocp-bin/4.20/install/ccm && cd ~/ocp-bin/4.20/install/ccm
+
+cat > 00-namespace.yaml <<'EOF'
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: oxide-cloud-controller-manager
+  annotations:
+    workload.openshift.io/allowed: management
+  labels:
+    pod-security.kubernetes.io/enforce: privileged
+    pod-security.kubernetes.io/audit: privileged
+    pod-security.kubernetes.io/warn: privileged
+    security.openshift.io/scc.podSecurityLabelSync: "false"
+    openshift.io/run-level: "0"
+EOF
+
+cat > 01-serviceaccount.yaml <<'EOF'
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: oxide-cloud-controller-manager
+  namespace: oxide-cloud-controller-manager
+EOF
+
+cat > 02-rbac.yaml <<'EOF'
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: system:oxide-cloud-controller-manager
+rules:
+- apiGroups: ["coordination.k8s.io"]
+  resources: ["leases"]
+  verbs: ["get", "watch", "list", "create", "update", "delete"]
+- apiGroups: [""]
+  resources: ["events"]
+  verbs: ["create", "patch", "update"]
+- apiGroups: [""]
+  resources: ["nodes"]
+  verbs: ["*"]
+- apiGroups: [""]
+  resources: ["nodes/status"]
+  verbs: ["patch"]
+- apiGroups: [""]
+  resources: ["services", "services/status"]
+  verbs: ["list", "patch", "update", "watch"]
+- apiGroups: [""]
+  resources: ["serviceaccounts"]
+  verbs: ["create"]
+- apiGroups: [""]
+  resources: ["persistentvolumes"]
+  verbs: ["get", "list", "update", "watch"]
+- apiGroups: [""]
+  resources: ["endpoints"]
+  verbs: ["create", "get", "list", "watch", "update"]
+- apiGroups: [""]
+  resources: ["configmaps"]
+  verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: system:oxide-cloud-controller-manager
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:oxide-cloud-controller-manager
+subjects:
+- kind: ServiceAccount
+  name: oxide-cloud-controller-manager
+  namespace: oxide-cloud-controller-manager
+EOF
+----
+
+[source,shell]
+----
+cat > 04-deployment.yaml <<EOF
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: oxide-cloud-controller-manager
+  namespace: oxide-cloud-controller-manager
+  labels:
+    k8s-app: oxide-cloud-controller-manager
+spec:
+  replicas: 2
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      k8s-app: oxide-cloud-controller-manager
+  template:
+    metadata:
+      annotations:
+        target.workload.openshift.io/management: '{"effect": "PreferredDuringScheduling"}'
+      labels:
+        k8s-app: oxide-cloud-controller-manager
+    spec:
+      hostNetwork: true
+      dnsPolicy: Default
+      serviceAccountName: oxide-cloud-controller-manager
+      priorityClassName: system-cluster-critical
+      nodeSelector:
+        node-role.kubernetes.io/control-plane: ""
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+          - topologyKey: kubernetes.io/hostname
+            labelSelector:
+              matchLabels:
+                k8s-app: oxide-cloud-controller-manager
+      tolerations:
+      - {key: CriticalAddonsOnly, operator: Exists}
+      - {key: node-role.kubernetes.io/master, operator: Exists, effect: NoSchedule}
+      - {key: node-role.kubernetes.io/control-plane, operator: Exists, effect: NoSchedule}
+      - {key: node.cloudprovider.kubernetes.io/uninitialized, operator: Exists, effect: NoSchedule}
+      - {key: node.kubernetes.io/not-ready, operator: Exists, effect: NoSchedule}
+      containers:
+      - name: oxide-cloud-controller-manager
+        image: ghcr.io/oxidecomputer/oxide-cloud-controller-manager:0.8.0
+        command: ["/usr/bin/oxide-cloud-controller-manager", "--cloud-provider=oxide"]
+        env:
+        - {name: KUBERNETES_SERVICE_HOST, value: api-int.${CLUSTER}.${BASE_DOMAIN}}
+        - {name: KUBERNETES_SERVICE_PORT, value: "6443"}
+        - name: OXIDE_HOST
+          valueFrom: {secretKeyRef: {name: oxide-cloud-controller-manager, key: oxide-host}}
+        - name: OXIDE_TOKEN
+          valueFrom: {secretKeyRef: {name: oxide-cloud-controller-manager, key: oxide-token}}
+        - name: OXIDE_PROJECT
+          valueFrom: {secretKeyRef: {name: oxide-cloud-controller-manager, key: oxide-project}}
+        resources:
+          requests: {cpu: 100m, memory: 50Mi}
+EOF
+----
+
+=== Deploy the CCM
+
+[source,shell]
+----
+cd ~/ocp-bin/4.20/install/ccm
+oc apply -f 00-namespace.yaml
+
+oc create secret generic oxide-cloud-controller-manager \
+  --namespace oxide-cloud-controller-manager \
+  --from-literal=oxide-host="https://${SILO_HOST}" \
+  --from-literal=oxide-token='PASTE-FULL-TOKEN-HERE' \
+  --from-literal=oxide-project="${PROJECT}"
+
+# Check the host. It must print the full silo URL, not just "https://"
+oc get secret oxide-cloud-controller-manager -n oxide-cloud-controller-manager \
+  -o jsonpath='{.data.oxide-host}' | base64 -d; echo
+# Self-signed or private-CA silo only: complete Appendix B now
+# (fetch silo-ca.crt, create the oxide-silo-ca ConfigMap, add the CA lines to 04-deployment.yaml)
+# oc create configmap oxide-silo-ca -n oxide-cloud-controller-manager --from-file=ca.crt=silo-ca.crt
+
+oc get secret,configmap -n oxide-cloud-controller-manager
+
+oc apply -f 01-serviceaccount.yaml -f 02-rbac.yaml -f 04-deployment.yaml
+----
+
+Expected outputs:
+
+[source,text]
+----
+% oc create configmap oxide-silo-ca -n oxide-cloud-controller-manager --from-file=ca.crt=silo-ca.crt
+
+configmap/oxide-silo-ca created
+
+% oc get secret,configmap -n oxide-cloud-controller-manager
+
+NAME                                    TYPE     DATA   AGE
+secret/oxide-cloud-controller-manager   Opaque   3      71s
+
+NAME                                 DATA   AGE
+configmap/kube-root-ca.crt           1      2m
+configmap/openshift-service-ca.crt   1      2m
+configmap/oxide-silo-ca              1      6s
+
+% oc apply -f 01-serviceaccount.yaml -f 02-rbac.yaml -f 04-deployment.yaml
+
+serviceaccount/oxide-cloud-controller-manager created
+clusterrole.rbac.authorization.k8s.io/system:oxide-cloud-controller-manager created
+clusterrolebinding.rbac.authorization.k8s.io/system:oxide-cloud-controller-manager created
+Warning: spec.template.spec.nodeSelector[node-role.kubernetes.io/master]: use "node-role.kubernetes.io/control-plane" instead
+deployment.apps/oxide-cloud-controller-manager created
+----
+
+The token goes in with `oc create secret` so it never lands in the install directory or the Ignition files. If a command returns `EOF` while the control plane is still forming, run it again.
+
+*Confirm CCM pods*
+
+[source,text]
+----
+% oc get pods -n oxide-cloud-controller-manager -o wide
+NAME                                             READY   STATUS    RESTARTS   AGE    IP           NODE       NOMINATED NODE   READINESS GATES
+oxide-cloud-controller-manager-64cb98485-2ln6n   1/1     Running   0          4m2s   10.40.0.11   ocp-cp-0   <none>           <none>
+oxide-cloud-controller-manager-64cb98485-dx48j   1/1     Running   0          4m2s   10.40.0.12   ocp-cp-1   <none>           <none>
+----
+
+=== Watch the CCM initialize the control plane
+
+[source,shell]
+----
+oc get nodes -o custom-columns='NAME:.metadata.name,STATUS:.status.conditions[-1].type,PROVIDER_ID:.spec.providerID,TAINTS:.spec.taints[*].key'
+----
+
+Expected result: two CCM pods `Running` on different control plane nodes, and all three control plane nodes `Ready` with an `oxide://` provider ID and only the `node-role.kubernetes.io/master` taint:
+
+Expected output:
+
+[source,text]
+----
+NAME       STATUS   PROVIDER_ID                                    TAINTS
+ocp-cp-0   Ready    oxide://02725418-298d-40ab-9ca2-bf79ca99c815   node-role.kubernetes.io/master
+ocp-cp-1   Ready    oxide://749d2c69-7241-4620-bf71-3d6e04f27635   node-role.kubernetes.io/master
+ocp-cp-2   Ready    oxide://570a0aae-4dc2-4bb8-aa90-b8432b3d2abe   node-role.kubernetes.io/master
+----
+
+=== Wait for bootstrap to complete
+
+[source,shell]
+----
+openshift-install wait-for bootstrap-complete --dir "$INSTALL_DIR" --log-level info
+----
+
+Expected output:
+
+[source,text]
+----
+INFO Waiting up to 20m0s (until 5:56PM EST) for the Kubernetes API at https://api.ocp.lab:6443...
+INFO API v1.33.13 up
+INFO Waiting up to 45m0s (until 6:22PM EST) for bootstrapping to complete...
+INFO Waiting for the bootstrap etcd member to be removed...
+INFO Bootstrap etcd member has been removed
+INFO It is now safe to remove the bootstrap resources
+INFO Time elapsed: 10m45s
+----
+
+== Phase 9: Remove bootstrap
+
+[source,shell]
+----
+ssh ubuntu@"$LB_FIP" "sudo sed -i '/ocp-bootstrap/d' /etc/haproxy/haproxy.cfg \
+  && sudo haproxy -c -f /etc/haproxy/haproxy.cfg && sudo systemctl reload haproxy"
+oxide instance stop   --project "$PROJECT" --instance ocp-bootstrap
+oxide instance delete --project "$PROJECT" --instance ocp-bootstrap   # once it shows stopped
+oxide disk delete     --project "$PROJECT" --disk ocp-bootstrap-boot
+aws s3 rm "s3://${BUCKET}/${CLUSTER}/bootstrap.ign"
+----
+
+== Phase 10: Workers
+
+=== Create the workers
+
+[source,shell]
+----
+mknode ocp-worker-0 10.40.0.21 "rhcos-${V}-worker" 4 16 120
+mknode ocp-worker-1 10.40.0.22 "rhcos-${V}-worker" 4 16 120
+mknode ocp-worker-2 10.40.0.23 "rhcos-${V}-worker" 4 16 120
+----
+
+=== Approve certificates
+
+Each worker requests a client certificate and then a serving certificate. Approve in a few rounds:
+
+[source,shell]
+----
+approve () { oc get csr -o json | jq -r '.items[] | select(.status == {}) | .metadata.name' | xargs -r oc adm certificate approve; }
+approve; sleep 120; approve; sleep 120; approve
+----
+
+=== Confirm the CCM initialized the workers
+
+[source,shell]
+----
+oc get nodes -o custom-columns='NAME:.metadata.name,PROVIDER_ID:.spec.providerID,TYPE:.metadata.labels.node\.kubernetes\.io/instance-type,TAINTS:.spec.taints[*].key'
+----
+
+Expected output:
+
+[source,text]
+----
+NAME           PROVIDER_ID                                    TYPE   TAINTS
+ocp-cp-0       oxide://02725418-298d-40ab-9ca2-bf79ca99c815   4-16   node-role.kubernetes.io/master
+ocp-cp-1       oxide://749d2c69-7241-4620-bf71-3d6e04f27635   4-16   node-role.kubernetes.io/master
+ocp-cp-2       oxide://570a0aae-4dc2-4bb8-aa90-b8432b3d2abe   4-16   node-role.kubernetes.io/master
+ocp-worker-0   oxide://90abf856-a57e-4ba6-a4b0-e922d98d45be   4-16   <none>
+ocp-worker-1   oxide://9c1d6d22-8383-4ae3-9ea0-5e38b5752420   4-16   <none>
+ocp-worker-2   oxide://5fa376fc-24e4-4934-94d1-ce6d6cff0809   4-16   <none>
+----
+
+The CCM sets the instance type label from the instance size (`4-16` is 4 vCPUs and 16 GiB). Workers show `UpdateInProgress` for a few minutes while they finish configuring and rebooting once.
+
+=== Add Zone Labels
+
+Once all 7 are Ready, add the zone labels and exclude the control plane from load balancers:
+
+[source,shell]
+----
+oc label node ocp-cp-0 ocp-worker-0 topology.kubernetes.io/zone=oxide-a
+oc label node ocp-cp-1 ocp-worker-1 topology.kubernetes.io/zone=oxide-b
+oc label node ocp-cp-2 ocp-worker-2 topology.kubernetes.io/zone=oxide-c
+----
+
+.Why zone labels?
+[TIP]
+====
+OpenShift and Kubernetes learn about failure domains from the topology.kubernetes.io/zone node label. Platform components and user workloads use it to spread replicas across zones, and conformance checks use it to confirm a highly available control plane spans more than one failure domain. The Oxide cloud controller manager doesn’t set this label in the current release, so we sets it by hand, one zone per sled-separated node. The anti-affinity groups are what make those labels accurate: each zone corresponds to a node that’s guaranteed to be on its own sled.
+====
+
+*Confirm the zone labels*
+
+[source,shell]
+----
+oc get nodes -L topology.kubernetes.io/zone
+----
+
+Example output:
+
+[source,text]
+----
+NAME           STATUS   ROLES                  AGE     VERSION    ZONE
+ocp-cp-0       Ready    control-plane,master   78m     v1.33.13   oxide-a
+ocp-cp-1       Ready    control-plane,master   77m     v1.33.13   oxide-b
+ocp-cp-2       Ready    control-plane,master   76m     v1.33.13   oxide-c
+ocp-worker-0   Ready    worker                 8m17s   v1.33.13   oxide-a
+ocp-worker-1   Ready    worker                 8m16s   v1.33.13   oxide-b
+ocp-worker-2   Ready    worker                 8m21s   v1.33.13   oxide-c
+ocp-worker-3   Ready    tests,worker           8m17s   v1.33.13   oxide-a
+----
+
+== Phase 11: Finish the install
+
+=== Check ingress
+
+[source,shell]
+----
+oc get ingresscontroller default -n openshift-ingress-operator -o jsonpath='{.status.endpointPublishingStrategy.type}{"\n"}'
+
+oc get pods -n openshift-ingress -o wide
+----
+
+Expected: `HostNetwork`, with router pods `Running` on worker nodes. The routers listen on the workers ports 80 and 443, which HAProxy forwards to.
+
+Expected output:
+
+[source,text]
+----
+% oc get ingresscontroller default -n openshift-ingress-operator \
+  -o jsonpath='{.status.endpointPublishingStrategy.type}{"\n"}'
+HostNetwork
+
+% oc get pods -n openshift-ingress -o wide
+NAME                              READY   STATUS    RESTARTS   AGE   IP           NODE           NOMINATED NODE   READINESS GATES
+router-default-6d87f9c78c-l7gvh   1/1     Running   0          33m   10.40.0.21   ocp-worker-0   <none>           <none>
+router-default-6d87f9c78c-skjv2   1/1     Running   0          33m   10.40.0.22   ocp-worker-1   <none>           <none>
+----
+
+=== Keep control plane nodes out of load balancers
+
+[source,shell]
+----
+oc label nodes --selector='node-role.kubernetes.io/master' \
+  node.kubernetes.io/exclude-from-external-load-balancers=true
+----
+
+The CCM attaches each `LoadBalancer` floating IP to the first eligible node by name. This label makes sure that it is a worker.
+
+Expected output:
+
+[source,text]
+----
+node/ocp-cp-0 labeled
+node/ocp-cp-1 labeled
+node/ocp-cp-2 labeled
+----
+
+=== Wait for install complete
+
+[source,shell]
+----
+openshift-install wait-for install-complete --dir "$INSTALL_DIR" --log-level info
+----
+
+The output ends with `Install complete!`, the web console URL, and the `kubeadmin` password. The password is also stored in `auth/kubeadmin-password` in the install directory. Treat it as a secret, and replace `kubeadmin` with an identity provider once the cluster is in use.
+
+Expected output:
+
+[source,text]
+----
+% openshift-install wait-for install-complete --dir cluster/ --log-level info
+INFO Waiting up to 40m0s (until 11:56PM EDT) for the cluster at https://api.ocp.lab:6443 to initialize...
+INFO Waiting up to 30m0s (until 11:46PM EDT) to ensure each cluster operator has finished progressing...
+INFO All cluster operators have completed progressing
+INFO Checking to see if there is a route at openshift-console/console...
+INFO Install complete!
+INFO To access the cluster as the system:admin user when using 'oc', run
+INFO     export KUBECONFIG=/Users/jatinderluthra/Documents/Projects/redhat-openshift-certification/ocp-bin/4.20/install/cluster/auth/kubeconfig
+INFO Access the OpenShift web-console here: https://console-openshift-console.apps.ocp.lab
+INFO Login to the console with user: "kubeadmin", and password: "*****-*****-*****-*****"
+INFO Time elapsed: 1m18s
+----
+
+== Phase 12: Validate OCP Cluster
+
+=== Cluster health
+
+[source,shell]
+----
+oc get nodes -o wide
+oc get clusteroperators
+oc adm wait-for-stable-cluster --minimum-stable-period=5m
+oc get clusterversion
+----
+
+Every cluster operator should show `AVAILABLE=True`, `PROGRESSING=False`, `DEGRADED=False`, and the cluster version should report our release (for example `Cluster version is 4.20.40`).
+
+=== Platform and CCM
+
+[source,shell]
+----
+oc get infrastructure cluster -o jsonpath='{.status.platformStatus}{"\n"}'
+oc get deploy -n oxide-cloud-controller-manager
+oc logs -n oxide-cloud-controller-manager deploy/oxide-cloud-controller-manager | grep -i "initialized cloud provider"
+----
+
+Expected output:
+
+[source,text]
+----
+% oc get infrastructure cluster -o jsonpath='{.status.platformStatus}{"\n"}'
+{"external":{"cloudControllerManager":{"state":"External"}},"type":"External"}
+
+% oc get deploy -n oxide-cloud-controller-manager
+NAME                             READY   UP-TO-DATE   AVAILABLE   AGE
+oxide-cloud-controller-manager   2/2     2            2           24h
+
+% oc logs -n oxide-cloud-controller-manager deploy/oxide-cloud-controller-manager | grep -i "initialized cloud provider"
+Found 2 pods, using pod/oxide-cloud-controller-manager-64cb98485-82krc
+I1015 22:11:02.681475       1 provider.go:69] "initialized cloud provider" type="oxide" project="ocp-pilot"
+----
+
+=== Web Console
+
+Open `https://console-openshift-console.apps.<cluster>.<base-domain>` and log in as `kubeadmin`. The overview shows *Infrastructure provider: External*, our OpenShift version, and the cluster status.
+
+.OpenShift console overview on Oxide: Infrastructure provider External, OpenShift 4.20.40, cluster healthy, 6 nodes.
+image::web-console.png[OpenShift web console overview on Oxide]
+
+== Appendix A: Lab DNS with dnsmasq
+
+Use this appendix when we don't have a DNS zone we can use, for example in a lab. It serves a private domain (for example `ocp.lab`, with base domain `lab`) from dnsmasq on `ocp-lb`, and points the nodes and our workstation at it. In a production deployment, use our own DNS instead.
+
+=== Firewall rule for DNS
+
+Add a second rule to `fw-new-rules.json` in Phase 1.2 so our workstation can reach dnsmasq through the floating IP. Nodes reach it inside the VPC through the default rules.
+
+[source,json]
+----
+{
+  "name": "allow-ocp-lb-dns",
+  "description": "dnsmasq on ocp-lb",
+  "status": "enabled", "direction": "inbound", "action": "allow", "priority": 100,
+  "targets": [{"type": "instance", "value": "ocp-lb"}],
+  "filters": {"protocols": [{"type": "udp"}, {"type": "tcp"}], "ports": ["53"]}
+}
+----
+
+=== Install and configure dnsmasq (replaces Phase 3)
+
+[source,shell]
+----
+ssh ubuntu@"$LB_FIP" 'sudo apt-get install -y dnsmasq; sudo systemctl stop dnsmasq'
+
+cat > ocp-dnsmasq.conf <<EOF
+listen-address=127.0.0.1,10.40.0.5
+bind-interfaces
+no-resolv
+server=8.8.8.8
+server=1.1.1.1
+domain-needed
+bogus-priv
+address=/api.${CLUSTER}.${BASE_DOMAIN}/${LB_FIP}
+address=/api-int.${CLUSTER}.${BASE_DOMAIN}/10.40.0.5
+address=/.apps.${CLUSTER}.${BASE_DOMAIN}/${LB_FIP}
+host-record=ocp-bootstrap.${CLUSTER}.${BASE_DOMAIN},10.40.0.10
+host-record=ocp-cp-0.${CLUSTER}.${BASE_DOMAIN},10.40.0.11
+host-record=ocp-cp-1.${CLUSTER}.${BASE_DOMAIN},10.40.0.12
+host-record=ocp-cp-2.${CLUSTER}.${BASE_DOMAIN},10.40.0.13
+host-record=ocp-worker-0.${CLUSTER}.${BASE_DOMAIN},10.40.0.21
+host-record=ocp-worker-1.${CLUSTER}.${BASE_DOMAIN},10.40.0.22
+host-record=ocp-worker-2.${CLUSTER}.${BASE_DOMAIN},10.40.0.23
+EOF
+ssh ubuntu@"$LB_FIP" 'sudo tee /etc/dnsmasq.d/ocp.conf >/dev/null' < ocp-dnsmasq.conf
+ssh ubuntu@"$LB_FIP" 'sudo dnsmasq --test && sudo systemctl enable dnsmasq && sudo systemctl restart dnsmasq'
+----
+
+Ubuntu already runs systemd-resolved on `127.0.0.53`. Binding dnsmasq to `127.0.0.1` and `10.40.0.5` only lets both run side by side.
+
+=== Point our workstation at dnsmasq
+
+[source,shell]
+----
+sudo mkdir -p /etc/resolver
+echo "nameserver ${LB_FIP}" | sudo tee /etc/resolver/${CLUSTER}.${BASE_DOMAIN}
+sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder
+dscacheutil -q host -a name api.${CLUSTER}.${BASE_DOMAIN}
+----
+
+Test with `dscacheutil` or `ping`. `dig` without `@server` doesn't use `/etc/resolver`.
+
+=== Point the nodes at dnsmasq on first boot
+
+Add `nameserver=10.40.0.5` to the first-boot kernel arguments in the Phase 5.4 loop, so Ignition can resolve the internal API name before the node is configured:
+
+[source,shell]
+----
+printf "set ignition_network_kcmdline='ignition.config.url=%s/%s.ign nameserver=10.40.0.5 console=ttyS0,115200n8'\n" "$S3_BASE" "$role"
+----
+
+=== Keep the nodes on dnsmasq after first boot
+
+Add a NetworkManager global DNS setting for control plane and worker nodes:
+
+[source,shell]
+----
+cd ~/ocp-bin/4.20/install
+
+for role in master worker; do
+cat > "dns-${role}.bu" <<EOF
+variant: openshift
+version: ${OCP_VERSION}.0
+metadata:
+  name: 00-${role}-lab-dns
+  labels:
+    machineconfiguration.openshift.io/role: ${role}
+storage:
+  files:
+  - path: /etc/NetworkManager/conf.d/99-lab-dns.conf
+    mode: 0644
+    overwrite: true
+    contents:
+      inline: |
+        [global-dns-domain-*]
+        servers=10.40.0.5
+EOF
+butane "dns-${role}.bu" -o "cluster/openshift/99_openshift-machineconfig_00-${role}-lab-dns.yaml"
+done
+----
+
+After `openshift-install create ignition-configs` in step 6.4, add the same file to `bootstrap.ign` (the bootstrap node doesn't receive MachineConfigs), then upload:
+
+[source,shell]
+----
+DNS_B64=$(printf '[global-dns-domain-*]\nservers=10.40.0.5\n' | base64 | tr -d '\n')
+jq --arg src "data:text/plain;charset=utf-8;base64,${DNS_B64}" \
+  '.storage.files += [{"path": "/etc/NetworkManager/conf.d/99-lab-dns.conf", "mode": 420, "overwrite": true, "contents": {"source": $src}}]' \
+  "$INSTALL_DIR/bootstrap.ign" > /tmp/b.ign && mv /tmp/b.ign "$INSTALL_DIR/bootstrap.ign"
+----
+
+On each node, `grep nameserver /etc/resolv.conf` then shows `nameserver 10.40.0.5`.
+
+== Appendix B: Silo with a self-signed or private-CA certificate
+
+If `curl https://$SILO_HOST/v1/ping` from our workstation fails with a certificate error, the silo certificate isn't signed by a publicly trusted CA. Two changes are needed.
+
+=== Oxide CLI
+
+Add `--insecure` to Oxide CLI commands, for example with a shell function in `ocp-env.sh` and in the ocp-lb shell:
+
+[source,shell]
+----
+oxide () { command oxide --insecure "$@"; }
+----
+
+=== Oxide CCM trust
+
+The CCM always verifies TLS, so give it the silo certificate (or, better, our organization's root CA certificate) to trust. Create a ConfigMap before step 7.5's `oc apply -f 04-deployment.yaml`:
+
+[source,shell]
+----
+openssl s_client -connect "${SILO_HOST}:443" -servername "$SILO_HOST" -showcerts </dev/null 2>/dev/null \
+  | awk '/BEGIN CERTIFICATE/,/END CERTIFICATE/' > silo-ca.crt
+openssl x509 -in silo-ca.crt -noout -subject -issuer -ext subjectAltName
+oc create configmap oxide-silo-ca -n oxide-cloud-controller-manager --from-file=ca.crt=silo-ca.crt
+----
+
+The certificate names must cover `$SILO_HOST`. Then add the following to the container and pod spec in `04-deployment.yaml`:
+
+[source,yaml]
+----
+    # under the container's env:
+        - name: SSL_CERT_FILE
+          value: /etc/oxide-ca/ca.crt
+        # under the container:
+        volumeMounts:
+        - {name: oxide-ca, mountPath: /etc/oxide-ca, readOnly: true}
+      # under the pod spec:
+      volumes:
+      - name: oxide-ca
+        configMap:
+          name: oxide-silo-ca
+----
+
+== References
+
+* Oxide Cloud Controller Manager guide: https://docs.oxide.computer/guides/integrations/cloud-controller-manager[docs.oxide.computer/guides/integrations/cloud-controller-manager]
+* Oxide Cloud Controller Manager source: https://github.com/oxidecomputer/oxide-cloud-controller-manager[github.com/oxidecomputer/oxide-cloud-controller-manager]
+* Oxide CLI reference: https://docs.oxide.computer/cli[docs.oxide.computer/cli]
+* Red Hat OpenShift Infrastructure Provider Onboarding Guide, Installing a cluster with Platform External: https://docs.providers.openshift.org/platform-external/installing[docs.providers.openshift.org/platform-external/installing]
+* Installing OpenShift on any platform (user-provisioned infrastructure): https://docs.redhat.com[docs.redhat.com]
+* Ignition supported platforms: https://coreos.github.io/ignition/supported-platforms[coreos.github.io/ignition/supported-platforms]

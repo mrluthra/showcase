@@ -2,7 +2,7 @@
 
 A step-by-step guide for installing Red Hat OpenShift Container Platform (OCP) cluster on Oxide virtual machines. It uses the `platform: External` install type with the [Oxide Cloud Controller Manager](https://github.com/oxidecomputer/oxide-cloud-controller-manager) (CCM), so OpenShift talks to the Oxide API directly.
 
-- PDF guide: [`ocp-on-oxide-install-guide.pdf`](ocp-on-oxide-install-guide.pdf)
+- Install guide: [`ocp-on-oxide-install-guide.adoc`](ocp-on-oxide-install-guide.adoc)
 
 ---
 
